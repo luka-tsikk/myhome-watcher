@@ -41,7 +41,6 @@ FAILURES_BEFORE_ALERT = 10  # consecutive failed runs before telling you
 HERE = Path(__file__).resolve().parent
 ENV_FILE = HERE / ".env"
 STATE_FILE = HERE / "state.json"
-KNOWN_FLATS_FILE = HERE / "known_flats.json"  # flats posted before 28 Nov
 USER_AGENT = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/130.0 Safari/537.36"
@@ -236,29 +235,6 @@ def is_agent(item):
     return bool(AGENT_PHRASES.search(item.get("comment") or ""))
 
 
-def fingerprint(item):
-    """Identify the flat itself, whatever listing ID or account posts it.
-
-    The same flat is often listed again under a new ID, by the owner or by
-    agents copying it. Same price, size, rooms, floor and street = same flat.
-    A re-listing at a different price counts as news and is sent.
-    """
-    usd = ((item.get("price") or {}).get("2") or {}).get("price_total")
-    where = item.get("street_id") or " ".join(
-        (item.get("address") or "").lower().split())
-    if usd is None or not item.get("area") or not where:
-        return None  # too little detail to compare safely
-    parts = (usd, item.get("area"), item.get("room"), item.get("floor"),
-             item.get("total_floors"), where)
-    return "|".join(str(p) for p in parts)
-
-
-def load_known_flats():
-    if KNOWN_FLATS_FILE.exists():
-        return json.loads(KNOWN_FLATS_FILE.read_text(encoding="utf-8"))
-    return {}
-
-
 def format_listing(item):
     esc = lambda v: html.escape(str(v))
     prices = item.get("price") or {}
@@ -313,9 +289,6 @@ def save_state(state):
     if len(seen) > 5000:
         keep = sorted(seen, key=seen.get)[-5000:]
         state["seen"] = {k: seen[k] for k in keep}
-    flats = state.get("flats", {})
-    if len(flats) > 5000:  # dicts keep insertion order: drop the oldest
-        state["flats"] = dict(list(flats.items())[-5000:])
     tmp = STATE_FILE.with_suffix(".tmp")
     tmp.write_text(json.dumps(state), encoding="utf-8")
     tmp.replace(STATE_FILE)
@@ -392,15 +365,6 @@ def main():
     state["failures"] = 0
     now = int(time.time())
 
-    # flats already posted, by fingerprint -> listing ID that was posted
-    flats = state.setdefault("flats", {})
-    known = load_known_flats()
-    for key, item in listings.items():
-        fp = fingerprint(item)
-        if fp and (first_run or key in state["seen"]) and not is_agent(item):
-            if fp not in known:
-                flats.setdefault(fp, key)
-
     if first_run:
         state["seen"] = {k: now for k in listings}
         save_state(state)
@@ -428,28 +392,18 @@ def main():
     new = [(k, i) for k, i in new if k not in agents]
     # oldest first, so the newest ends up at the bottom of the chat
     new.sort(key=lambda pair: pair[1].get("last_updated") or "")
-    sent = reposts = 0
+    sent = 0
     for key, item in new[:MAX_ALERTS_PER_RUN]:
-        fp = fingerprint(item)
-        original = fp and (flats.get(fp) or known.get(fp))
-        if original and original != key:
-            state["seen"][key] = now
-            reposts += 1
-            log(f"skipped {key}: same flat as {original}, already posted")
-            continue
         try:
             send_listing(token, chat_id, item)
         except TelegramError as e:
             log(f"could not send {key}: {e} - will retry next run")
             break
         state["seen"][key] = now
-        if fp:
-            flats[fp] = key
         sent += 1
         time.sleep(1.1)
     save_state(state)
-    log(f"checked {len(listings)} listings, {len(new)} new, {sent} sent, "
-        f"{reposts} repeats skipped")
+    log(f"checked {len(listings)} listings, {len(new)} new, {sent} sent")
     return 0
 
 
