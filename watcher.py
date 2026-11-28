@@ -7,6 +7,9 @@ state.json, send a Telegram message for every ID not seen before.
     python3 watcher.py            normal run
     python3 watcher.py --dry-run  fetch and print, send nothing, save nothing
     python3 watcher.py --test     send one test message to Telegram
+
+Bot commands (sent to the bot in Telegram, acted on at the next run):
+    /stop  /start  /status
 """
 import gzip
 import html
@@ -123,6 +126,47 @@ def send_listing(token, chat_id, item):
             log(f"photo failed ({e}), sending text instead")
     telegram(token, "sendMessage", chat_id=chat_id, text=caption,
              parse_mode="HTML")
+
+
+def handle_commands(token, chat_id, state):
+    """Act on /stop, /start and /status sent to the bot by the owner."""
+    params = {"timeout": 0, "allowed_updates": json.dumps(["message"])}
+    first_time = "tg_offset" not in state
+    if not first_time:
+        params["offset"] = state["tg_offset"]
+    try:
+        updates = telegram(token, "getUpdates", **params)
+    except TelegramError as e:
+        log(f"could not read bot commands: {e}")
+        return
+    say = lambda text: telegram(token, "sendMessage", chat_id=chat_id,
+                                text=text)
+    for update in updates:
+        state["tg_offset"] = update["update_id"] + 1
+        if first_time:
+            continue  # messages from before this feature existed
+        msg = update.get("message") or {}
+        if str((msg.get("chat") or {}).get("id")) != str(chat_id):
+            continue  # only the owner may control the watcher
+        words = (msg.get("text") or "").split()
+        command = words[0].split("@")[0].lower() if words else ""
+        if command == "/stop":
+            state["paused"] = True
+            log("paused by /stop")
+            say("⏸ Stopped. No alerts until you send /start.")
+        elif command == "/start":
+            if state.get("paused"):
+                state["paused"] = False
+                state["resync"] = True
+                log("resumed by /start")
+                say("▶️ Started. You'll hear about listings posted "
+                    "from now on.")
+            else:
+                say("▶️ Already running.")
+        elif command == "/status":
+            say("⏸ Stopped. Send /start to resume." if state.get("paused")
+                else "▶️ Running. Send /stop to pause.")
+    state.setdefault("tg_offset", 0)
 
 
 # ---- myhome.ge ------------------------------------------------------------
@@ -284,6 +328,12 @@ def main():
     if first_run:
         state = {"seen": {}, "failures": 0}
 
+    handle_commands(token, chat_id, state)
+    if state.get("paused"):
+        save_state(state)
+        log("paused - send /start to the bot to resume")
+        return 0
+
     try:
         listings = fetch_listings()
     except Exception as e:
@@ -313,6 +363,14 @@ def main():
                       "listings recorded; you'll hear about new ones "
                       "(Tbilisi, rent, owner, up to $600).")
         log(f"first run: recorded {len(listings)} listings")
+        return 0
+
+    if state.pop("resync", False):
+        # just resumed: whatever appeared while stopped is not announced
+        state["seen"].update({k: now for k in listings
+                              if k not in state["seen"]})
+        save_state(state)
+        log(f"resumed: recorded {len(listings)} current listings")
         return 0
 
     new = [(k, i) for k, i in listings.items() if k not in state["seen"]]
