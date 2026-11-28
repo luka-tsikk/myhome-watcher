@@ -57,7 +57,8 @@ def log(msg):
 # ---- .env -----------------------------------------------------------------
 def read_env():
     """Settings from the environment (server) or the .env file (this Mac)."""
-    keys = ("TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID")
+    keys = ("TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID",
+            "TELEGRAM_OWNER_CHAT_ID")
     env = {k: os.environ[k].strip() for k in keys if os.environ.get(k)}
     if ENV_FILE.exists():
         for line in ENV_FILE.read_text(encoding="utf-8").splitlines():
@@ -128,9 +129,14 @@ def send_listing(token, chat_id, item):
              parse_mode="HTML")
 
 
-def handle_commands(token, chat_id, state):
-    """Act on /stop, /start and /status sent to the bot by the owner."""
-    params = {"timeout": 0, "allowed_updates": json.dumps(["message"])}
+def handle_commands(token, allowed_chats, state):
+    """Act on /stop, /start and /status sent from an allowed chat.
+
+    Works for private chats, groups and channels; the reply goes to the
+    chat the command came from.
+    """
+    params = {"timeout": 0,
+              "allowed_updates": json.dumps(["message", "channel_post"])}
     first_time = "tg_offset" not in state
     if not first_time:
         params["offset"] = state["tg_offset"]
@@ -139,15 +145,16 @@ def handle_commands(token, chat_id, state):
     except TelegramError as e:
         log(f"could not read bot commands: {e}")
         return
-    say = lambda text: telegram(token, "sendMessage", chat_id=chat_id,
-                                text=text)
     for update in updates:
         state["tg_offset"] = update["update_id"] + 1
         if first_time:
             continue  # messages from before this feature existed
-        msg = update.get("message") or {}
-        if str((msg.get("chat") or {}).get("id")) != str(chat_id):
-            continue  # only the owner may control the watcher
+        msg = update.get("message") or update.get("channel_post") or {}
+        source = str((msg.get("chat") or {}).get("id"))
+        if source not in allowed_chats:
+            continue  # strangers who find the bot cannot control it
+        say = lambda text: telegram(token, "sendMessage", chat_id=source,
+                                    text=text)
         words = (msg.get("text") or "").split()
         command = words[0].split("@")[0].lower() if words else ""
         if command == "/stop":
@@ -328,7 +335,10 @@ def main():
     if first_run:
         state = {"seen": {}, "failures": 0}
 
-    handle_commands(token, chat_id, state)
+    # alerts go to TELEGRAM_CHAT_ID; commands are also accepted from the
+    # owner's private chat (TELEGRAM_OWNER_CHAT_ID), if set
+    allowed = {chat_id, env.get("TELEGRAM_OWNER_CHAT_ID", "")} - {""}
+    handle_commands(token, allowed, state)
     if state.get("paused"):
         save_state(state)
         log("paused - send /start to the bot to resume")
