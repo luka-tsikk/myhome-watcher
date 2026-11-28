@@ -57,7 +57,9 @@ jobs:
             if ! git diff --quiet -- state.json; then
               git commit -q -m "Update seen listings" -- state.json
             fi
-            git pull -q --rebase || git rebase --abort || true
+            # if someone edited state.json on GitHub meanwhile, this job's
+            # copy wins ("theirs" means the local commit during a rebase)
+            git pull -q --rebase -X theirs || git rebase --abort || true
             git push -q || true
             wait=$((CHECK_EVERY_SECONDS - (SECONDS - started)))
             if [ "$wait" -gt 0 ]; then sleep "$wait"; fi
